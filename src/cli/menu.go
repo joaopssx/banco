@@ -10,185 +10,325 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/crypto/bcrypt"
+	"golang.org/x/term"
 )
 
 const maxAttempts = 3
-const blockDuration = 10 * time.Second
+const tempoInativo = 2 * time.Minute
+
+const (
+	corReset = "\033[0m"
+	corVermelho = "\033[31m"
+	corVerde = "\033[32m"
+)
+
+var bloqueios = []time.Duration{
+	10 * time.Second,
+	30 * time.Second,
+	2 * time.Minute,
+	10 * time.Minute,
+}
+
+func tempoBloqueio(nivel int) time.Duration {
+	if nivel >= len(bloqueios) {
+		return bloqueios[len(bloqueios)-1]
+	}
+	return bloqueios[nivel]
+}
+
+func leTexto(reader *bufio.Reader) string {
+	ch := make(chan string)
+	go func() {
+		str, _ := reader.ReadString('\n')
+		ch <- strings.TrimSpace(str)
+	}()
+
+	select {
+	case str := <-ch:
+		return str
+	case <-time.After(tempoInativo):
+		fmt.Println("\ntempo limite excedido, saindo...")
+		os.Exit(0)
+		return ""
+	}
+}
+
+func leSenha(prompt string) string {
+	fmt.Print(prompt)
+	fd := int(os.Stdin.Fd())
+	oldState, err := term.MakeRaw(fd)
+	if err != nil {
+		reader := bufio.NewReader(os.Stdin)
+		return leTexto(reader)
+	}
+
+	ch := make(chan string)
+	go func() {
+		var pwd []byte
+		b := make([]byte, 1)
+		for {
+			n, err := os.Stdin.Read(b)
+			if err != nil || n == 0 {
+				break
+			}
+			if b[0] == '\r' || b[0] == '\n' {
+				break
+			}
+			if b[0] == 8 || b[0] == 127 {
+				if len(pwd) > 0 {
+					pwd = pwd[:len(pwd)-1]
+					fmt.Print("\b \b")
+				}
+				continue
+			}
+			if b[0] == 3 || b[0] == 4 {
+				os.Exit(0)
+			}
+			pwd = append(pwd, b[0])
+			fmt.Print("*")
+		}
+		ch <- string(pwd)
+	}()
+
+	select {
+	case p := <-ch:
+		term.Restore(fd, oldState)
+		fmt.Print("\r\n")
+		return p
+	case <-time.After(tempoInativo):
+		term.Restore(fd, oldState)
+		fmt.Print("\r\ntempo limite excedido, saindo...\r\n")
+		os.Exit(0)
+		return ""
+	}
+}
+
+func checaSenha(senha string) error {
+	if len(senha) < 6 {
+		return fmt.Errorf("senha muito curta (min 6)")
+	}
+	if senha == "123456" || senha == "12345678" || senha == "000000" || senha == "111111" {
+		return fmt.Errorf("senha muito fraca")
+	}
+	for _, c := range senha {
+		if c < '0' || c > '9' {
+			return fmt.Errorf("use apenas numeros na senha")
+		}
+	}
+	return nil
+}
 
 func Start() {
-	accounts, err := db.InitDB()
+	contas, err := db.InitDB()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "erro ao inicializar banco de dados: %v\n", err)
+		fmt.Printf("erro ao iniciar bd: %v\n", err)
 		return
 	}
 
 	reader := bufio.NewReader(os.Stdin)
 
 	for {
-		fmt.Println("\nsistema bancario")
+		fmt.Println("\n--- banco ---")
 		fmt.Println("1. entrar")
 		fmt.Println("2. criar conta")
-		fmt.Println("3. sair")
+		fmt.Println("3. listar contas")
+		fmt.Println("4. sair")
 		fmt.Print("opcao: ")
 
-		optionStr, _ := reader.ReadString('\n')
-		optionStr = strings.TrimSpace(optionStr)
+		op := leTexto(reader)
 
-		switch optionStr {
+		switch op {
 		case "1":
-			login(accounts, reader)
+			login(contas, reader)
 		case "2":
-			createAccount(accounts, reader)
+			criarConta(contas, reader)
 		case "3":
-			fmt.Println("saindo...")
+			listarContas(contas)
+		case "4":
+			fmt.Println("falou!")
 			return
 		default:
-			fmt.Fprintf(os.Stderr, "opcao invalida.\n")
+			fmt.Println("opcao invalida")
 		}
 	}
 }
 
-func createAccount(accounts map[string]*models.Account, reader *bufio.Reader) {
+func listarContas(contas map[string]*models.Account) {
+	fmt.Println("\ncontas cadastradas:")
+	if len(contas) == 0 {
+		fmt.Println("nada por aqui.")
+		return
+	}
+	for user := range contas {
+		fmt.Printf("- %s\n", user)
+	}
+}
+
+func criarConta(contas map[string]*models.Account, reader *bufio.Reader) {
 	fmt.Print("\nnovo usuario: ")
-	username, _ := reader.ReadString('\n')
-	username = strings.TrimSpace(username)
+	user := leTexto(reader)
 
-	if username == "" {
-		fmt.Fprintf(os.Stderr, "usuario nao pode ser vazio.\n")
+	if user == "" {
+		fmt.Println("usuario invalido")
 		return
 	}
 
-	if _, exists := accounts[username]; exists {
-		fmt.Fprintf(os.Stderr, "usuario ja existe.\n")
+	if _, jaExiste := contas[user]; jaExiste {
+		fmt.Println("usuario ja existe")
 		return
 	}
 
-	fmt.Print("nova senha: ")
-	password, _ := reader.ReadString('\n')
-	password = strings.TrimSpace(password)
+	senha := leSenha("nova senha: ")
 
-	if password == "" {
-		fmt.Fprintf(os.Stderr, "senha nao pode ser vazia.\n")
+	if err := checaSenha(senha); err != nil {
+		fmt.Printf("erro: %v\n", err)
 		return
 	}
 
-	accounts[username] = &models.Account{
-		Username: username,
-		Password: password,
-		Balance:  0.0,
+	hash, err := bcrypt.GenerateFromPassword([]byte(senha), bcrypt.DefaultCost)
+	if err != nil {
+		fmt.Println("erro ao gerar hash")
+		return
 	}
 
-	db.SaveDB(accounts)
-	fmt.Println("conta criada com sucesso.")
+	contas[user] = &models.Account{
+		Username:     user,
+		PasswordHash: string(hash),
+		Balance:      0.0,
+	}
+
+	db.SaveDB(contas)
+	fmt.Println("conta criada!")
 }
 
-func login(accounts map[string]*models.Account, reader *bufio.Reader) {
+func login(contas map[string]*models.Account, reader *bufio.Reader) {
 	fmt.Print("\nusuario: ")
-	username, _ := reader.ReadString('\n')
-	username = strings.TrimSpace(username)
+	user := leTexto(reader)
 
-	fmt.Print("senha: ")
-	password, _ := reader.ReadString('\n')
-	password = strings.TrimSpace(password)
-
-	account, exists := accounts[username]
-	if !exists {
-		fmt.Fprintf(os.Stderr, "usuario ou senha incorretos.\n")
+	conta, achou := contas[user]
+	if !achou {
+		leSenha("senha: ")
+		fmt.Println("credenciais invalidas")
 		return
 	}
 
-	if time.Now().Before(account.BlockedUntil) {
-		remainingTime := time.Until(account.BlockedUntil).Round(time.Second)
-		fmt.Fprintf(os.Stderr, "conta bloqueada. tente novamente em %v.\n", remainingTime)
+	if time.Now().Before(conta.BlockedUntil) {
+		falta := time.Until(conta.BlockedUntil).Round(time.Second)
+		fmt.Printf("bloqueado. tente em %v\n", falta)
 		return
 	}
 
-	if account.Password != password {
-		account.IncorrectAttempts++
-		remaining := maxAttempts - account.IncorrectAttempts
-		if remaining > 0 {
-			fmt.Fprintf(os.Stderr, "usuario ou senha incorretos. tentativas restantes: %d\n", remaining)
+	senha := leSenha("senha: ")
+
+	err := bcrypt.CompareHashAndPassword([]byte(conta.PasswordHash), []byte(senha))
+	if err != nil {
+		conta.IncorrectAttempts++
+		resto := maxAttempts - conta.IncorrectAttempts
+		if resto > 0 {
+			fmt.Printf("senha errada. %d tentativas sobrando\n", resto)
 		} else {
-			account.BlockedUntil = time.Now().Add(blockDuration)
-			account.IncorrectAttempts = 0
-			fmt.Fprintf(os.Stderr, "limite de tentativas atingido. conta bloqueada por %v.\n", blockDuration)
+			duracao := tempoBloqueio(conta.BlockLevel)
+			conta.BlockedUntil = time.Now().Add(duracao)
+			conta.IncorrectAttempts = 0
+			conta.BlockLevel++
+			fmt.Printf("conta bloqueada por %v.\n", duracao)
 		}
-		db.SaveDB(accounts)
+		db.SaveDB(contas)
 		return
 	}
 
-	account.IncorrectAttempts = 0
-	db.SaveDB(accounts)
-	showMenu(account, accounts, reader)
+	conta.IncorrectAttempts = 0
+	conta.BlockLevel = 0
+	db.SaveDB(contas)
+	menuConta(conta, contas, reader)
 }
 
-func showMenu(account *models.Account, accounts map[string]*models.Account, reader *bufio.Reader) {
+func menuConta(conta *models.Account, contas map[string]*models.Account, reader *bufio.Reader) {
 	for {
-		fmt.Println("\nmenu da conta")
-		fmt.Println("1. consultar saldo")
-		fmt.Println("2. depositar dinheiro")
-		fmt.Println("3. sacar dinheiro")
-		fmt.Println("4. historico de operacoes")
-		fmt.Println("5. sair da conta")
+		fmt.Println("\n-- menu --")
+		fmt.Println("1. saldo")
+		fmt.Println("2. depositar")
+		fmt.Println("3. sacar")
+		fmt.Println("4. extrato")
+		fmt.Println("5. sair")
 		fmt.Print("opcao: ")
 
-		optionStr, _ := reader.ReadString('\n')
-		optionStr = strings.TrimSpace(optionStr)
+		op := leTexto(reader)
 
-		switch optionStr {
+		switch op {
 		case "1":
-			fmt.Printf("\nusuario: %s\n", account.Username)
-			fmt.Printf("saldo atual: r$ %.2f\n", account.Balance)
+			fmt.Printf("\nuser: %s\n", conta.Username)
+			fmt.Printf("saldo: r$ %.2f\n", conta.Balance)
 		case "2":
-			fmt.Print("\nvalor do deposito: r$ ")
-			amountStr, _ := reader.ReadString('\n')
-			amountStr = strings.TrimSpace(amountStr)
-			amountStr = strings.ReplaceAll(amountStr, ",", ".")
-			amount, err := strconv.ParseFloat(amountStr, 64)
+			fmt.Print("\nvalor deposito: r$ ")
+			valStr := leTexto(reader)
+			valStr = strings.ReplaceAll(valStr, ",", ".")
+			val, err := strconv.ParseFloat(valStr, 64)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "valor invalido.\n")
+				fmt.Println("valor invalido")
 				continue
 			}
-			err = services.Deposit(account, amount)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "%v\n", err)
+			if err = services.Deposit(conta, val); err != nil {
+				fmt.Println(err)
 			} else {
-				db.SaveDB(accounts)
-				fmt.Println("deposito realizado com sucesso.")
+				db.SaveDB(contas)
+				fmt.Printf("%sdeposito ok!%s\n", corVerde, corReset)
 			}
 		case "3":
-			fmt.Print("\nvalor do saque: r$ ")
-			amountStr, _ := reader.ReadString('\n')
-			amountStr = strings.TrimSpace(amountStr)
-			amountStr = strings.ReplaceAll(amountStr, ",", ".")
-			amount, err := strconv.ParseFloat(amountStr, 64)
+			fmt.Print("\nvalor saque: r$ ")
+			valStr := leTexto(reader)
+			valStr = strings.ReplaceAll(valStr, ",", ".")
+			val, err := strconv.ParseFloat(valStr, 64)
 			if err != nil {
-				fmt.Fprintf(os.Stderr, "valor invalido.\n")
+				fmt.Println("valor invalido")
 				continue
 			}
-			err = services.Withdraw(account, amount)
-			if err != nil {
-				fmt.Fprintf(os.Stderr, "%v\n", err)
+			if err = services.Withdraw(conta, val); err != nil {
+				fmt.Println(err)
 			} else {
-				db.SaveDB(accounts)
-				fmt.Println("saque realizado com sucesso.")
+				db.SaveDB(contas)
+				fmt.Printf("%ssaque ok!%s\n", corVermelho, corReset)
 			}
 		case "4":
-			fmt.Println("\nhistorico")
-			if len(account.History) == 0 {
-				fmt.Println("nenhuma operacao realizada.")
-			} else {
-				for _, op := range account.History {
-					fmt.Println(op)
+			fmt.Println("\n1. tudo")
+			fmt.Println("2. ultimos 7 dias")
+			fmt.Print("opcao: ")
+			optExtrato := leTexto(reader)
+
+			agora := time.Now()
+			var filtrado []models.Transaction
+
+			for _, op := range conta.History {
+				if optExtrato == "2" {
+					if agora.Sub(op.Date) <= 7*24*time.Hour {
+						filtrado = append(filtrado, op)
+					}
+				} else {
+					filtrado = append(filtrado, op)
 				}
 			}
-			fmt.Printf("\ntotal de depositos: %d\n", account.DepositCount)
-			fmt.Printf("total de saques: %d\n", account.WithdrawCount)
+
+			if len(filtrado) == 0 {
+				fmt.Println("nada no extrato")
+			} else {
+				for _, op := range filtrado {
+					dataStr := op.Date.Format("02/01/2006 15:04:05")
+					if op.Type == "deposit" {
+						fmt.Printf("[%s] %s%s%s\n", dataStr, corVerde, op.Description, corReset)
+					} else {
+						fmt.Printf("[%s] %s%s%s\n", dataStr, corVermelho, op.Description, corReset)
+					}
+				}
+			}
+			fmt.Printf("\ndepositos: %d\n", conta.DepositCount)
+			fmt.Printf("saques: %d\n", conta.WithdrawCount)
 		case "5":
-			fmt.Println("\nsaindo da conta...")
+			fmt.Println("saindo da conta...")
 			return
 		default:
-			fmt.Fprintf(os.Stderr, "opcao invalida.\n")
+			fmt.Println("opcao invalida")
 		}
 	}
 }

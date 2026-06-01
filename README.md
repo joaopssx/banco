@@ -3,22 +3,25 @@
 sistema simples de banco por terminal, feito em go.
 
 ## o que ele faz
-- criar conta
-- fazer login com bloqueio de segurança (3 tentativas erradas bloqueiam a conta por 10s)
-- depositar e sacar dinheiro (sem deixar o saldo negativo)
-- consultar saldo atual
-- ver histórico detalhado de operações
-- salva tudo automaticamente em um banco de dados json local
+- criar conta (agora com senha de no min 6 numeros e sem senhas fracas)
+- login com bloqueio progressivo (erra 3 vezes e toma block de 10s, dps 30s, 2min, 10min)
+- digitar senha sem ninguem ver (fica tudo `***`)
+- depositar e sacar dinheiro (verde pro deposito e vermelho pro saque)
+- consultar saldo e extrato (com filtro pros ultimos 7 dias)
+- suporte a varias contas
+- desloga sozinho depois de 2 minutos se vc nao fizer nada
+- salva tudo em um arquivo `accounts.enc` criptografado (aes-256) pra ninguem xeretar
 
 ## como rodar
-você só precisa ter o go instalado na máquina. rode o comando abaixo na pasta raiz:
+só precisa ter o go instalado. na pasta raiz, roda:
 
 ```bash
 go run src/main.go
 ```
 
-## estrutura do projeto
-- `src/models`: estrutura de dados das contas
-- `src/services`: regras de negócio para saque e depósito
-- `src/db`: persistência de dados no arquivo json
-- `src/cli`: loop principal e menus interativos do terminal
+## onde fica cada coisa
+- `src/models`: estrutura das contas e transacoes
+- `src/services`: regras de saque e deposito
+- `src/db`: mexe com arquivo e criptografia
+- `src/cli`: telas do terminal e inputs
+
